@@ -46,7 +46,7 @@ namespace osu.Server.Spectator
         /// <summary>Custom ruleset <paramref name="id"/>, loaded (once per pinned DLL).</summary>
         public static Ruleset Get(int id)
         {
-            var pin = pinFor(id) ?? throw new ArgumentException("Invalid ruleset ID provided.");
+            var pin = pinFor(id) ?? throw new UnsupportedRulesetException();
             var ruleset = by_sha256.GetOrAdd(pin.Sha256, _ => load(pin));
             ruleset.RulesetInfo.OnlineID = id;
             return ruleset;

@@ -5,7 +5,7 @@
 # of Amazon S3, which ppy's build always uses. See TomYum docs/lazer.md.
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build-env
 ARG SPECTATOR_REPO=https://github.com/ppy/osu-server-spectator
-ARG SPECTATOR_REF=e5fb2ae26e36ec0dce32c6fcbcd053f70073a414
+ARG SPECTATOR_REF=b6464981751527a632c04ef8518d37394b75fd64
 RUN git clone "$SPECTATOR_REPO" /src && git -C /src checkout "$SPECTATOR_REF"
 WORKDIR /src/osu.Server.Spectator
 # ppy's packages are on 10.0.13 (October 2026's fixes), but ppy.osu.Game still brings MessagePack 3.1.8:
@@ -35,8 +35,8 @@ RUN grep -q 'usage.Item.ScoreTokens.Add(scoreToken.Value);' Hubs/Spectator/Spect
     && grep -q 'TomYumPauseTracker>()' Extensions/ServiceCollectionExtensions.cs
 # Custom rulesets (rulesets.info, pinned on TomYum's website) in multiplayer and spectating: see TomYumRulesets.cs.
 COPY TomYumRulesets.cs TomYumRulesets.cs
-RUN grep -q 'throw new ArgumentException("Invalid ruleset ID provided.");' LegacyHelper.cs \
-    && sed -i 's/throw new ArgumentException("Invalid ruleset ID provided.");/return TomYumRulesets.Get(id);/' LegacyHelper.cs \
+RUN grep -q 'throw new UnsupportedRulesetException();' LegacyHelper.cs \
+    && sed -i 's/throw new UnsupportedRulesetException();/return TomYumRulesets.Get(id);/' LegacyHelper.cs \
     && test "$(grep -rlE '[A-Za-z.]+ < 0 \|\| [A-Za-z.]+ > ILegacyRuleset.MAX_LEGACY_RULESET_ID' --include=*.cs Hubs | wc -l)" = 3 \
     && grep -rlE '[A-Za-z.]+ < 0 \|\| [A-Za-z.]+ > ILegacyRuleset.MAX_LEGACY_RULESET_ID' --include=*.cs Hubs \
        | xargs perl -0pi -e 's/\b([A-Za-z.]+) < 0 \|\| \1 > ILegacyRuleset\.MAX_LEGACY_RULESET_ID/!osu.Server.Spectator.TomYumRulesets.IsKnown($1)/g' \
