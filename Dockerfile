@@ -10,6 +10,12 @@ RUN git clone "$SPECTATOR_REPO" /src && git -C /src checkout "$SPECTATOR_REF"
 WORKDIR /src/osu.Server.Spectator
 # ppy's packages are on 10.0.13 (October 2026's fixes), but ppy.osu.Game still brings MessagePack 3.1.8:
 # 3.1.9 fixes a denial of service (CVE-2026-92707), 3.1.10 a ReDoS.
+# The game packages, pinned: server and clients move to a new lazer release together (somtum-dev-46). NuGet has no
+# package for every lazer release, so this is the newest published one that behaves like the clients (1124.0 changes
+# the legacy max-score estimate, dac23f461e). ppy's spectator may be on a newer tag.
+ARG OSU_GAME_VERSION=2026.1026.0
+RUN for p in ppy.osu.Game ppy.osu.Game.Rulesets.Osu ppy.osu.Game.Rulesets.Taiko ppy.osu.Game.Rulesets.Catch ppy.osu.Game.Rulesets.Mania; do \
+        dotnet add package "$p" --version "$OSU_GAME_VERSION" || exit 1; done
 RUN dotnet add package MessagePack --version 3.1.12
 # MySqlConnector 2.6.1 fixes a password leak in zero-configuration TLS (GHSA-473q-m89c-ghf8). AutoMapper stays on osu.Game's 13.0.1 (MIT), as in TomYum.
 RUN dotnet add package MySqlConnector --version 2.6.2
