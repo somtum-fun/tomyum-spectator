@@ -38,7 +38,9 @@ namespace osu.Server.Spectator.Hubs.Spectator
     /// </summary>
     public sealed class TomYumStableSpectate : BackgroundService
     {
+        public const string NODES_KEY = "tomyum:stable-spectate:nodes";
         public const string PLAYERS_KEY = "tomyum:stable-spectate:players";
+        public const string SPECTATOR_NODES_KEY = "tomyum:stable-spectate:spectator-nodes";
         public const string WATCHED_KEY = "tomyum:stable-spectate:watched";
         public const string FRAMES_CHANNEL = "tomyum:stable-spectate:frames";
 
@@ -46,7 +48,9 @@ namespace osu.Server.Spectator.Hubs.Spectator
         public const string WATCHERS_KEY = "tomyum:stable-spectate:watchers";
 
         private const string playing_verb = "Playing on osu!(stable) (experimental)";
+        private const long node_stale_ms = 12_000;
 
+        private static readonly string instance_id = $"{Environment.MachineName}:{Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture)[..8]}";
         private static readonly TimeSpan interval = TimeSpan.FromSeconds(2);
         private static readonly JsonSerializerOptions json = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
 
@@ -167,16 +171,27 @@ namespace osu.Server.Spectator.Hubs.Spectator
             }
         }
 
+        public override async Task StopAsync(CancellationToken cancellationToken)
+        {
+            await base.StopAsync(cancellationToken);
+
+            try
+            {
+                var db = redis.GetDatabase();
+                await db.HashDeleteAsync(SPECTATOR_NODES_KEY, instance_id);
+                await publishMergedWatchers(db, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            }
+            catch (Exception)
+            {
+            }
+        }
+
         private async Task tick()
         {
             var db = redis.GetDatabase();
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
-            var raw = await db.StringGetAsync(PLAYERS_KEY);
-            var next = raw.IsNullOrEmpty
-                ? new Dictionary<int, StablePlayer>()
-                : (JsonSerializer.Deserialize<Dictionary<string, StablePlayer>>(raw.ToString(), json) ?? new Dictionary<string, StablePlayer>())
-                  .Where(kv => int.TryParse(kv.Key, NumberStyles.None, CultureInfo.InvariantCulture, out _))
-                  .ToDictionary(kv => int.Parse(kv.Key, CultureInfo.InvariantCulture), kv => kv.Value);
+            var next = await readOnlinePlayers(db, nowMs);
             players = next;
 
             // Plays that ended without a last bundle (the bot left, the player stopped): finished for the watchers.
@@ -196,11 +211,18 @@ namespace osu.Server.Spectator.Hubs.Spectator
             foreach (int userId in watchers.Keys.Where(id => !next.ContainsKey(id)).ToList())
                 watchers.TryRemove(userId, out _);
 
-            int[] watched = watchers.Where(kv => !kv.Value.IsEmpty).Select(kv => kv.Key).ToArray();
-            await db.StringSetAsync(WATCHED_KEY, JsonSerializer.Serialize(watched), TimeSpan.FromSeconds(10));
-            var watcherIds = watchers.Where(kv => !kv.Value.IsEmpty)
-                                     .ToDictionary(kv => kv.Key.ToString(CultureInfo.InvariantCulture), kv => kv.Value.Values.Distinct().ToArray());
-            await db.StringSetAsync(WATCHERS_KEY, JsonSerializer.Serialize(watcherIds), TimeSpan.FromSeconds(10));
+            int[] localWatched = watchers.Where(kv => !kv.Value.IsEmpty).Select(kv => kv.Key).ToArray();
+            var localWatcherIds = watchers.Where(kv => !kv.Value.IsEmpty)
+                                          .ToDictionary(kv => kv.Key.ToString(CultureInfo.InvariantCulture), kv => kv.Value.Values.Distinct().ToArray());
+            var specSnapshot = JsonSerializer.Serialize(new SpectatorNodeSnapshot
+            {
+                AtUnixMs = nowMs,
+                Watched = localWatched,
+                Watchers = localWatcherIds,
+            });
+            await db.HashSetAsync(SPECTATOR_NODES_KEY, instance_id, specSnapshot);
+            await db.KeyExpireAsync(SPECTATOR_NODES_KEY, TimeSpan.FromSeconds(30), CommandFlags.FireAndForget);
+            await publishMergedWatchers(db, nowMs);
 
             shown = presences(next);
 
@@ -339,8 +361,14 @@ namespace osu.Server.Spectator.Hubs.Spectator
                 // Only the watchers who asked for stable players (StartWatching), not everyone in the player's lazer group.
                 var group = spectatorHub.Clients.Clients(set.Keys.ToList());
 
-                // A new song (or another map than the play we know): a new play for the watchers.
-                if (m.Action == 1 || !plays.TryGetValue(userId, out var state) || state.BeatmapID != (int)m.BeatmapId)
+                // Mid-play join: StartWatching already announced UserBeganPlaying and is waiting for the first frame bundle;
+                // don't send Quit + a duplicate UserBeganPlaying when BanchoBot attaches and stable sends its initial Action=1.
+                bool samePendingPlay = plays.TryGetValue(userId, out var state)
+                                       && (m.BeatmapId <= 0 || state.BeatmapID == (int)m.BeatmapId)
+                                       && !last_frame_time.ContainsKey(userId);
+
+                // A new song (retry) or a different beatmap than the play we know: start a new play for the watchers.
+                if (!samePendingPlay && (m.Action == 1 || state == null || (m.BeatmapId > 0 && state.BeatmapID != (int)m.BeatmapId)))
                 {
                     if (plays.ContainsKey(userId))
                         await finish(userId, SpectatedUserState.Quit);
@@ -350,6 +378,9 @@ namespace osu.Server.Spectator.Hubs.Spectator
                     state = begin(userId, new StablePlayer { BeatmapId = m.BeatmapId, Mode = m.Mode, Mods = m.Mods, Playing = true });
                     await group.SendAsync(nameof(ISpectatorClient.UserBeganPlaying), userId, state);
                 }
+
+                if (state == null)
+                    return;
 
                 if (m.Frames.Length > 0)
                 {
@@ -551,6 +582,141 @@ namespace osu.Server.Spectator.Hubs.Spectator
         }
 
         private static double ratio(double hit, double total) => total > 0 ? hit / total : 1;
+
+        private static async Task<Dictionary<int, StablePlayer>> readOnlinePlayers(IDatabase db, long nowMs)
+        {
+            var nodeEntries = await db.HashGetAllAsync(NODES_KEY);
+            if (nodeEntries.Length > 0)
+            {
+                var merged = new Dictionary<int, (long AtUnixMs, StablePlayer Player)>();
+                var stale = new List<RedisValue>();
+
+                foreach (var entry in nodeEntries)
+                {
+                    if (entry.Value.IsNullOrEmpty)
+                    {
+                        stale.Add(entry.Name);
+                        continue;
+                    }
+
+                    GameNodeSnapshot? snap;
+                    try
+                    {
+                        snap = JsonSerializer.Deserialize<GameNodeSnapshot>(entry.Value.ToString(), json);
+                    }
+                    catch (JsonException)
+                    {
+                        stale.Add(entry.Name);
+                        continue;
+                    }
+
+                    if (snap == null || nowMs - snap.AtUnixMs > node_stale_ms)
+                    {
+                        stale.Add(entry.Name);
+                        continue;
+                    }
+
+                    if (snap.Players == null)
+                        continue;
+
+                    foreach (var (k, v) in snap.Players)
+                    {
+                        if (!int.TryParse(k, NumberStyles.None, CultureInfo.InvariantCulture, out int uid))
+                            continue;
+                        if (!merged.TryGetValue(uid, out var prev) || snap.AtUnixMs >= prev.AtUnixMs)
+                            merged[uid] = (snap.AtUnixMs, v);
+                    }
+                }
+
+                if (stale.Count > 0)
+                    await db.HashDeleteAsync(NODES_KEY, stale.ToArray(), CommandFlags.FireAndForget);
+
+                if (merged.Count > 0 || nodeEntries.Length > stale.Count)
+                    return merged.ToDictionary(kv => kv.Key, kv => kv.Value.Player);
+            }
+
+            var raw = await db.StringGetAsync(PLAYERS_KEY);
+            return raw.IsNullOrEmpty
+                ? new Dictionary<int, StablePlayer>()
+                : (JsonSerializer.Deserialize<Dictionary<string, StablePlayer>>(raw.ToString(), json) ?? new Dictionary<string, StablePlayer>())
+                  .Where(kv => int.TryParse(kv.Key, NumberStyles.None, CultureInfo.InvariantCulture, out _))
+                  .ToDictionary(kv => int.Parse(kv.Key, CultureInfo.InvariantCulture), kv => kv.Value);
+        }
+
+        private static async Task publishMergedWatchers(IDatabase db, long nowMs)
+        {
+            var entries = await db.HashGetAllAsync(SPECTATOR_NODES_KEY);
+            var mergedWatched = new HashSet<int>();
+            var mergedWatchers = new Dictionary<string, HashSet<int>>(StringComparer.Ordinal);
+            var stale = new List<RedisValue>();
+
+            foreach (var entry in entries)
+            {
+                if (entry.Value.IsNullOrEmpty)
+                {
+                    stale.Add(entry.Name);
+                    continue;
+                }
+
+                SpectatorNodeSnapshot? snap;
+                try
+                {
+                    snap = JsonSerializer.Deserialize<SpectatorNodeSnapshot>(entry.Value.ToString(), json);
+                }
+                catch (JsonException)
+                {
+                    stale.Add(entry.Name);
+                    continue;
+                }
+
+                if (snap == null || nowMs - snap.AtUnixMs > node_stale_ms)
+                {
+                    stale.Add(entry.Name);
+                    continue;
+                }
+
+                if (snap.Watched != null)
+                {
+                    foreach (int uid in snap.Watched)
+                        mergedWatched.Add(uid);
+                }
+
+                if (snap.Watchers != null)
+                {
+                    foreach (var (k, ids) in snap.Watchers)
+                    {
+                        if (ids == null || ids.Length == 0)
+                            continue;
+                        if (!mergedWatchers.TryGetValue(k, out var set))
+                            mergedWatchers[k] = set = new HashSet<int>();
+                        foreach (int wid in ids)
+                            set.Add(wid);
+                    }
+                }
+            }
+
+            if (stale.Count > 0)
+                await db.HashDeleteAsync(SPECTATOR_NODES_KEY, stale.ToArray(), CommandFlags.FireAndForget);
+
+            await db.StringSetAsync(WATCHED_KEY, JsonSerializer.Serialize(mergedWatched.ToArray()), TimeSpan.FromSeconds(12));
+            await db.StringSetAsync(
+                WATCHERS_KEY,
+                JsonSerializer.Serialize(mergedWatchers.ToDictionary(kv => kv.Key, kv => kv.Value.ToArray(), StringComparer.Ordinal)),
+                TimeSpan.FromSeconds(12));
+        }
+
+        public sealed class GameNodeSnapshot
+        {
+            public long AtUnixMs { get; set; }
+            public Dictionary<string, StablePlayer>? Players { get; set; }
+        }
+
+        public sealed class SpectatorNodeSnapshot
+        {
+            public long AtUnixMs { get; set; }
+            public int[]? Watched { get; set; }
+            public Dictionary<string, int[]>? Watchers { get; set; }
+        }
 
         /// <summary>A MetadataHub connection that asked for stable players (or watches the online list).</summary>
         private sealed class Subscriber
