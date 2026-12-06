@@ -11,9 +11,22 @@ using System.Net.Http;
 using System.Reflection;
 using System.Runtime.Loader;
 using System.Security.Cryptography;
+using System.Text;
 using Dapper;
 using MySqlConnector;
+using osu.Framework.Extensions;
+using osu.Game.Beatmaps;
+using osu.Game.Beatmaps.Formats;
+using osu.Game.Extensions;
+using osu.Game.IO.Legacy;
+using osu.Game.IO.Serialization;
+using osu.Game.Replays.Legacy;
 using osu.Game.Rulesets;
+using osu.Game.Rulesets.Replays;
+using osu.Game.Rulesets.Replays.Types;
+using osu.Game.Scoring;
+using osu.Game.Scoring.Legacy;
+using SharpCompress.Compressors.LZMA;
 
 namespace osu.Server.Spectator
 {
@@ -126,6 +139,114 @@ namespace osu.Server.Spectator
 
             protected override Assembly? Load(AssemblyName assemblyName) =>
                 Default.Assemblies.FirstOrDefault(a => a.GetName().Name == assemblyName.Name);
+        }
+
+        public const byte CUSTOM_RULESET_ID = 255;
+
+        public static bool CanEncodeCustom(Score score, IBeatmap? beatmap = null) =>
+            score?.ScoreInfo?.Ruleset != null
+            && !score.ScoreInfo.Ruleset.IsLegacyRuleset()
+            && !string.IsNullOrEmpty(score.ScoreInfo.Ruleset.ShortName)
+            && score.ScoreInfo.BeatmapInfo != null
+            && score.Replay != null
+            && (beatmap != null || score.Replay.Frames.All(f => f is LegacyReplayFrame))
+            && score.Replay.Frames.All(f => f is LegacyReplayFrame or IConvertibleReplayFrame);
+
+        public static bool EncodeCustomReplay(Score score, IBeatmap? beatmap, Stream stream, bool leaveOpen = false)
+        {
+            if (!CanEncodeCustom(score, beatmap))
+            {
+                Console.Error.WriteLine($"TomYum: skipping custom replay for score {score?.ScoreInfo?.OnlineID} ({score?.ScoreInfo?.Ruleset?.ShortName}): cannot encode.");
+                return false;
+            }
+
+            using (var sw = new SerializationWriter(stream, leaveOpen))
+            {
+                sw.Write(CUSTOM_RULESET_ID);
+                sw.Write(score.ScoreInfo.Ruleset.ShortName);
+                sw.Write(score.ScoreInfo.TotalScoreVersion);
+                sw.Write(score.ScoreInfo.BeatmapInfo!.MD5Hash);
+                sw.Write(score.ScoreInfo.User.Username);
+                sw.Write(FormattableString.Invariant($"lazer-{score.ScoreInfo.User.Username}-{score.ScoreInfo.Date}").ComputeMD5Hash());
+                sw.Write((ushort)(score.ScoreInfo.GetCount300() ?? 0));
+                sw.Write((ushort)(score.ScoreInfo.GetCount100() ?? 0));
+                sw.Write((ushort)(score.ScoreInfo.GetCount50() ?? 0));
+                sw.Write((ushort)(score.ScoreInfo.GetCountGeki() ?? 0));
+                sw.Write((ushort)(score.ScoreInfo.GetCountKatu() ?? 0));
+                sw.Write((ushort)(score.ScoreInfo.GetCountMiss() ?? 0));
+                sw.Write((int)score.ScoreInfo.TotalScore);
+                sw.Write((ushort)score.ScoreInfo.MaxCombo);
+                sw.Write(score.ScoreInfo.IsPerfect());
+
+                int legacyMods = 0;
+                try
+                {
+                    legacyMods = (int)score.ScoreInfo.Ruleset.CreateInstance().ConvertToLegacyMods(score.ScoreInfo.Mods);
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"TomYum: couldn't convert legacy mods for {score.ScoreInfo.Ruleset.ShortName}, writing 0: {ex.Message}");
+                }
+
+                sw.Write(legacyMods);
+                sw.Write(string.Empty);
+                sw.Write(score.ScoreInfo.Date.DateTime);
+                sw.WriteByteArray(compress(replayStringContent(score, beatmap)));
+                sw.Write(score.ScoreInfo.LegacyOnlineID);
+                // writeModSpecificData is empty in LegacyScoreEncoder
+                sw.WriteByteArray(compress(LegacyReplaySoloScoreInfo.FromScore(score.ScoreInfo).Serialize()));
+            }
+
+            return true;
+        }
+
+        private static byte[] compress(string data)
+        {
+            byte[] content = new ASCIIEncoding().GetBytes(data);
+
+            using (var outStream = new MemoryStream())
+            {
+                using (var lzma = LzmaStream.Create(new LzmaEncoderProperties(false, 1 << 21, 255), false, outStream))
+                {
+                    outStream.Write(lzma.Properties);
+
+                    long fileSize = content.Length;
+                    for (int i = 0; i < 8; i++)
+                        outStream.WriteByte((byte)(fileSize >> (8 * i)));
+
+                    lzma.Write(content);
+                }
+
+                return outStream.ToArray();
+            }
+        }
+
+        private static string replayStringContent(Score score, IBeatmap? beatmap)
+        {
+            var replayData = new StringBuilder();
+
+            double offset = beatmap?.BeatmapVersion < 5 ? -LegacyBeatmapDecoder.EARLY_VERSION_TIMING_OFFSET : 0;
+            int lastTime = 0;
+
+            if (score.Replay != null)
+            {
+                foreach (var f in score.Replay.Frames)
+                {
+                    var legacyFrame = f switch
+                    {
+                        LegacyReplayFrame legacy => legacy,
+                        IConvertibleReplayFrame convertible => convertible.ToLegacy(beatmap!),
+                        _ => throw new ArgumentException("Frame could not be converted to legacy frames", nameof(f)),
+                    };
+
+                    int time = (int)Math.Round(legacyFrame.Time + offset);
+                    replayData.Append(FormattableString.Invariant($"{time - lastTime}|{legacyFrame.MouseX ?? 0}|{legacyFrame.MouseY ?? 0}|{(int)legacyFrame.ButtonState},"));
+                    lastTime = time;
+                }
+            }
+
+            replayData.Append(@"-12345|0|0|0");
+            return replayData.ToString();
         }
     }
 }
