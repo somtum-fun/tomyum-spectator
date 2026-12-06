@@ -31,8 +31,10 @@ namespace osu.Server.Spectator.Hubs.Multiplayer
 
             try
             {
+                var dbName = System.Environment.GetEnvironmentVariable("DB_NAME") ?? "osu";
+                var dbPass = System.Environment.GetEnvironmentVariable("DB_PASS");
                 await using var connection = new MySqlConnection(
-                    $"Server={AppSettings.DatabaseHost};Port={AppSettings.DatabasePort};Database=osu;User ID={AppSettings.DatabaseUser};ConnectionTimeout=5");
+                    $"Server={AppSettings.DatabaseHost};Port={AppSettings.DatabasePort};Database={dbName};User ID={AppSettings.DatabaseUser};Password={dbPass};ConnectionTimeout=5");
                 await connection.OpenAsync(cancellationToken);
 
                 await connection.ExecuteAsync(

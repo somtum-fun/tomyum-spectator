@@ -3,19 +3,26 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
+using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Hosting;
+using osu.Game.Beatmaps;
+using osu.Game.Beatmaps.Formats;
 using osu.Game.Beatmaps.Legacy;
+using osu.Game.IO;
 using osu.Game.Online.API;
 using osu.Game.Online.Metadata;
 using osu.Game.Online.Spectator;
 using osu.Game.Replays.Legacy;
 using osu.Game.Rulesets.Mods;
+using osu.Game.Rulesets.Objects;
 using osu.Game.Rulesets.Scoring;
+using osu.Game.Scoring;
 using osu.Game.Users;
 using osu.Server.Spectator.Database;
 using osu.Server.Spectator.Entities;
@@ -43,16 +50,21 @@ namespace osu.Server.Spectator.Hubs.Spectator
         public const string SPECTATOR_NODES_KEY = "tomyum:stable-spectate:spectator-nodes";
         public const string WATCHED_KEY = "tomyum:stable-spectate:watched";
         public const string FRAMES_CHANNEL = "tomyum:stable-spectate:frames";
+        public const string WAKE_CHANNEL = "tomyum:stable-spectate:wake";
 
         /// <summary>Who on lazer watches each stable player (<c>{"player id": [watcher ids]}</c>), so the player's client can show them.</summary>
         public const string WATCHERS_KEY = "tomyum:stable-spectate:watchers";
 
         private const string playing_verb = "Playing on osu!(stable) (experimental)";
         private const long node_stale_ms = 12_000;
+        private const int max_beatmap_cache = 512;
+        private const int max_osu_bytes = 4 * 1024 * 1024;
 
         private static readonly string instance_id = $"{Environment.MachineName}:{Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture)[..8]}";
         private static readonly TimeSpan interval = TimeSpan.FromSeconds(2);
         private static readonly JsonSerializerOptions json = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+        private static readonly HttpClient beatmap_http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+        private static readonly string beatmap_url_template = Environment.GetEnvironmentVariable("TOMYUM_BEATMAP_URL") ?? "http://server:8080/osu/{0}";
 
         private static readonly ConcurrentDictionary<int, ConcurrentDictionary<string, int>> watchers = new ConcurrentDictionary<int, ConcurrentDictionary<string, int>>();
         private static readonly ConcurrentDictionary<int, SpectatorState> plays = new ConcurrentDictionary<int, SpectatorState>();
@@ -60,6 +72,12 @@ namespace osu.Server.Spectator.Hubs.Spectator
         // The last frame time sent to the watchers of each play: an older frame (stable sometimes repeats or reorders a
         // few) is dropped, as lazer's replay can't go back in time.
         private static readonly ConcurrentDictionary<int, float> last_frame_time = new ConcurrentDictionary<int, float>();
+        private static readonly ConcurrentDictionary<int, float> first_frame_time = new ConcurrentDictionary<int, float>();
+        private static readonly ConcurrentDictionary<int, (float X, float Y)> last_cursor = new ConcurrentDictionary<int, (float X, float Y)>();
+        private static readonly ConcurrentDictionary<int, StableScore> last_score = new ConcurrentDictionary<int, StableScore>();
+        private static readonly ConcurrentDictionary<int, FrameDataBundle> last_seed_bundle = new ConcurrentDictionary<int, FrameDataBundle>();
+        private static readonly ConcurrentDictionary<int, CancellationTokenSource> pending_pass_cts = new ConcurrentDictionary<int, CancellationTokenSource>();
+        private static readonly ConcurrentDictionary<string, BeatmapSummary?> beatmap_summaries = new ConcurrentDictionary<string, BeatmapSummary?>(StringComparer.Ordinal);
 
         // When each play's last bundle came. A play whose player stopped playing isn't quit until none has come for a while:
         // stable's status changes before its last bundle (passed or failed) arrives, and that bundle gives lazer the results.
@@ -67,13 +85,20 @@ namespace osu.Server.Spectator.Hubs.Spectator
         private static readonly TimeSpan last_bundle_wait = TimeSpan.FromSeconds(10);
         private static readonly ConcurrentDictionary<string, Subscriber> subscribers = new ConcurrentDictionary<string, Subscriber>();
         private static readonly SemaphoreSlim sending = new SemaphoreSlim(1, 1);
+        private static readonly SemaphoreSlim watcher_sync_lock = new SemaphoreSlim(1, 1);
         private static volatile Dictionary<int, StablePlayer> players = new Dictionary<int, StablePlayer>();
         private static volatile Dictionary<int, UserPresence> shown = new Dictionary<int, UserPresence>();
         private static DateTimeOffset friendsReadAt = DateTimeOffset.MinValue;
 
+        private static IConnectionMultiplexer? shared_redis;
         private static IHubContext<SpectatorHub>? spectatorHub;
         private static IHubContext<MetadataHub>? metadataHub;
         private static EntityStore<MetadataClientState>? metadataStore;
+
+        static TomYumStableSpectate()
+        {
+            LegacyBeatmapDecoder.Register();
+        }
 
         private readonly IConnectionMultiplexer redis;
         private readonly IDatabaseFactory databaseFactory;
@@ -83,6 +108,7 @@ namespace osu.Server.Spectator.Hubs.Spectator
         {
             this.redis = redis;
             this.databaseFactory = databaseFactory;
+            shared_redis = redis;
             TomYumStableSpectate.spectatorHub = spectatorHub;
             TomYumStableSpectate.metadataHub = metadataHub;
             TomYumStableSpectate.metadataStore = metadataStore;
@@ -100,11 +126,18 @@ namespace osu.Server.Spectator.Hubs.Spectator
                     return;
 
                 watchers.GetOrAdd(userId, _ => new ConcurrentDictionary<string, int>())[connectionId] = watcherUserId;
+                _ = pushWatchersNowAsync();
 
                 // Mid-play: the watcher gets the play now, and its frames once the bot has joined.
-                var state = plays.TryGetValue(userId, out var current) ? current : player.Playing ? begin(userId, player) : null;
+                var state = plays.TryGetValue(userId, out var current)
+                    ? current
+                    : (player.Playing && player.BeatmapId > 0 ? begin(userId, player) : null);
                 if (state != null && spectatorHub != null)
+                {
                     await spectatorHub.Clients.Client(connectionId).SendAsync(nameof(ISpectatorClient.UserBeganPlaying), userId, state);
+                    if (last_seed_bundle.TryGetValue(userId, out var seed))
+                        await spectatorHub.Clients.Client(connectionId).SendAsync(nameof(ISpectatorClient.UserSentFrames), userId, seed);
+                }
             }
             catch (Exception e)
             {
@@ -115,8 +148,36 @@ namespace osu.Server.Spectator.Hubs.Spectator
         /// <summary>SpectatorHub.EndWatchingUser and a connection's clean-up.</summary>
         public static void EndWatching(string connectionId, int userId)
         {
-            if (watchers.TryGetValue(userId, out var set) && set.TryRemove(connectionId, out _) && set.IsEmpty)
-                watchers.TryRemove(userId, out _);
+            if (watchers.TryGetValue(userId, out var set) && set.TryRemove(connectionId, out _))
+            {
+                if (set.IsEmpty)
+                    watchers.TryRemove(userId, out _);
+                _ = pushWatchersNowAsync();
+            }
+        }
+
+        private static async Task pushWatchersNowAsync()
+        {
+            var mux = shared_redis;
+            if (mux == null)
+                return;
+
+            await watcher_sync_lock.WaitAsync();
+            try
+            {
+                var db = mux.GetDatabase();
+                long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                await writeLocalWatchersAndMerge(db, nowMs);
+                await mux.GetSubscriber().PublishAsync(RedisChannel.Literal(WAKE_CHANNEL), "1", CommandFlags.FireAndForget);
+            }
+            catch (Exception e)
+            {
+                Console.WriteLine($"TomYum stable spectate: immediate watcher sync failed: {e.Message}");
+            }
+            finally
+            {
+                watcher_sync_lock.Release();
+            }
         }
 
         /// <summary>MetadataHub.TomYumWatchStablePlayers: a client turns "Show osu!(stable) players" on or off.</summary>
@@ -211,18 +272,15 @@ namespace osu.Server.Spectator.Hubs.Spectator
             foreach (int userId in watchers.Keys.Where(id => !next.ContainsKey(id)).ToList())
                 watchers.TryRemove(userId, out _);
 
-            int[] localWatched = watchers.Where(kv => !kv.Value.IsEmpty).Select(kv => kv.Key).ToArray();
-            var localWatcherIds = watchers.Where(kv => !kv.Value.IsEmpty)
-                                          .ToDictionary(kv => kv.Key.ToString(CultureInfo.InvariantCulture), kv => kv.Value.Values.Distinct().ToArray());
-            var specSnapshot = JsonSerializer.Serialize(new SpectatorNodeSnapshot
+            await watcher_sync_lock.WaitAsync();
+            try
             {
-                AtUnixMs = nowMs,
-                Watched = localWatched,
-                Watchers = localWatcherIds,
-            });
-            await db.HashSetAsync(SPECTATOR_NODES_KEY, instance_id, specSnapshot);
-            await db.KeyExpireAsync(SPECTATOR_NODES_KEY, TimeSpan.FromSeconds(30), CommandFlags.FireAndForget);
-            await publishMergedWatchers(db, nowMs);
+                await writeLocalWatchersAndMerge(db, nowMs);
+            }
+            finally
+            {
+                watcher_sync_lock.Release();
+            }
 
             shown = presences(next);
 
@@ -361,14 +419,62 @@ namespace osu.Server.Spectator.Hubs.Spectator
                 // Only the watchers who asked for stable players (StartWatching), not everyone in the player's lazer group.
                 var group = spectatorHub.Clients.Clients(set.Keys.ToList());
 
+                // Fallback PassedSubmitted (Action = 9) from TomYum's ScoreSubmittedEvent: update score metadata and
+                // arm a short fallback pass in case osu!(stable) did not emit a separate Action = 3 bundle.
+                if (m.Action == 9)
+                {
+                    if (!plays.TryGetValue(userId, out var activePlay))
+                        return;
+
+                    if (m.Score != null)
+                    {
+                        if (last_score.TryGetValue(userId, out var prevScore))
+                        {
+                            last_score[userId] = new StableScore
+                            {
+                                Count300 = prevScore.Count300,
+                                Count100 = prevScore.Count100,
+                                Count50 = prevScore.Count50,
+                                CountGeki = prevScore.CountGeki,
+                                CountKatu = prevScore.CountKatu,
+                                CountMiss = m.Score.CountMiss,
+                                TotalScore = m.Score.TotalScore > 0 ? m.Score.TotalScore : prevScore.TotalScore,
+                                MaxCombo = Math.Max(m.Score.MaxCombo, prevScore.MaxCombo),
+                                Combo = prevScore.Combo,
+                            };
+                        }
+                        else
+                        {
+                            last_score[userId] = m.Score;
+                        }
+                    }
+
+                    last_bundle_at[userId] = DateTimeOffset.UtcNow;
+                    scheduleFallbackPass(userId, activePlay);
+                    return;
+                }
+
                 // Mid-play join: StartWatching already announced UserBeganPlaying and is waiting for the first frame bundle;
                 // don't send Quit + a duplicate UserBeganPlaying when BanchoBot attaches and stable sends its initial Action=1.
                 bool samePendingPlay = plays.TryGetValue(userId, out var state)
                                        && (m.BeatmapId <= 0 || state.BeatmapID == (int)m.BeatmapId)
                                        && !last_frame_time.ContainsKey(userId);
 
+                // Detect a quick retry on the same beatmap when BanchoBot joined or polled after Action=1 was already past:
+                // frame time jumps back near 0 from > 5s into the map.
+                bool unannouncedRetry = !samePendingPlay
+                                        && state != null
+                                        && m.Action == 0
+                                        && m.Frames.Length > 0
+                                        && m.Frames[0].Length >= 4
+                                        && last_frame_time.TryGetValue(userId, out float prevTime)
+                                        && prevTime > 5000f
+                                        && m.Frames[0][0] >= -5000f
+                                        && m.Frames[0][0] < 5000f
+                                        && m.Frames[0][0] < prevTime - 3000f;
+
                 // A new song (retry) or a different beatmap than the play we know: start a new play for the watchers.
-                if (!samePendingPlay && (m.Action == 1 || state == null || (m.BeatmapId > 0 && state.BeatmapID != (int)m.BeatmapId)))
+                if (!samePendingPlay && (m.Action == 1 || unannouncedRetry || state == null || (m.BeatmapId > 0 && state.BeatmapID != (int)m.BeatmapId)))
                 {
                     if (plays.ContainsKey(userId))
                         await finish(userId, SpectatedUserState.Quit);
@@ -382,10 +488,14 @@ namespace osu.Server.Spectator.Hubs.Spectator
                 if (state == null)
                     return;
 
+                if (m.Score != null)
+                    last_score[userId] = m.Score;
+                var effectiveScore = m.Score ?? (last_score.TryGetValue(userId, out var cachedScore) ? cachedScore : null);
+
+                var frames = new List<LegacyReplayFrame>();
                 if (m.Frames.Length > 0)
                 {
                     float last = last_frame_time.GetValueOrDefault(userId, float.MinValue);
-                    var frames = new List<LegacyReplayFrame>();
 
                     foreach (var f in m.Frames.Where(f => f.Length >= 4))
                     {
@@ -393,24 +503,35 @@ namespace osu.Server.Spectator.Hubs.Spectator
                             continue;
 
                         last = f[0];
+                        if (!first_frame_time.ContainsKey(userId))
+                            first_frame_time[userId] = last;
+                        last_cursor[userId] = (f[1], f[2]);
                         frames.Add(new LegacyReplayFrame(f[0], f[1], f[2], (ReplayButtonState)(int)f[3]));
                     }
 
-                    last_frame_time[userId] = last;
                     if (frames.Count > 0)
-                        await group.SendAsync(nameof(ISpectatorClient.UserSentFrames), userId, new FrameDataBundle(header(state, m.Score), frames));
+                        last_frame_time[userId] = last;
                 }
 
                 last_bundle_at[userId] = DateTimeOffset.UtcNow;
                 if (m.Action != 0)
                     Console.WriteLine($"TomYum stable spectate: {userId} bundle action {m.Action}, {m.Frames.Length} frames");
 
+                if (m.Action == 3)
+                {
+                    await completePassedPlayAsync(userId, state, group, frames, effectiveScore);
+                    return;
+                }
+
+                if (frames.Count > 0)
+                {
+                    var bundleHeader = header(state, effectiveScore, null);
+                    last_seed_bundle[userId] = new FrameDataBundle(bundleHeader, new List<LegacyReplayFrame> { frames[^1] });
+                    await group.SendAsync(nameof(ISpectatorClient.UserSentFrames), userId, new FrameDataBundle(bundleHeader, frames));
+                }
+
                 switch (m.Action)
                 {
-                    case 3:
-                        await finish(userId, SpectatedUserState.Passed);
-                        break;
-
                     case 4:
                         await finish(userId, SpectatedUserState.Failed);
                         break;
@@ -443,14 +564,96 @@ namespace osu.Server.Spectator.Hubs.Spectator
                 State = SpectatedUserState.Playing,
             };
             plays[userId] = state;
+            last_bundle_at[userId] = DateTimeOffset.UtcNow;
             last_frame_time.TryRemove(userId, out _);
+            first_frame_time.TryRemove(userId, out _);
+            last_cursor.TryRemove(userId, out _);
+            last_score.TryRemove(userId, out _);
+            last_seed_bundle.TryRemove(userId, out _);
+            cancelFallbackPass(userId);
+            if (state.BeatmapID is int bid && bid > 0)
+                _ = getBeatmapSummaryAsync(bid, state.RulesetID ?? 0, state.Mods.ToArray());
             return state;
+        }
+
+        private static void cancelFallbackPass(int userId)
+        {
+            if (pending_pass_cts.TryRemove(userId, out var cts))
+            {
+                cts.Cancel();
+                cts.Dispose();
+            }
+        }
+
+        private static void scheduleFallbackPass(int userId, SpectatorState expectedState)
+        {
+            cancelFallbackPass(userId);
+            var cts = new CancellationTokenSource();
+            pending_pass_cts[userId] = cts;
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(1500), cts.Token);
+                    if (!plays.TryGetValue(userId, out var current) || !ReferenceEquals(current, expectedState) || spectatorHub == null)
+                        return;
+                    if (!watchers.TryGetValue(userId, out var set) || set.IsEmpty)
+                        return;
+
+                    var group = spectatorHub.Clients.Clients(set.Keys.ToList());
+                    last_score.TryGetValue(userId, out var effectiveScore);
+                    Console.WriteLine($"TomYum stable spectate: {userId} completing play via submitted score fallback");
+                    await completePassedPlayAsync(userId, current, group, new List<LegacyReplayFrame>(), effectiveScore);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (Exception e)
+                {
+                    Console.WriteLine($"TomYum stable spectate: fallback pass failed for {userId}: {e.Message}");
+                }
+            });
+        }
+
+        private static async Task completePassedPlayAsync(int userId, SpectatorState state, IClientProxy group, List<LegacyReplayFrame> frames, StableScore? effectiveScore)
+        {
+            cancelFallbackPass(userId);
+
+            BeatmapSummary? summary = null;
+            if (state.BeatmapID is int bid && bid > 0)
+                summary = await getBeatmapSummaryAsync(bid, state.RulesetID ?? 0, state.Mods.ToArray());
+
+            bool hasJudgedBeforeEnd = first_frame_time.TryGetValue(userId, out float firstT)
+                                      && (summary == null || firstT <= summary.Value.LastObjectEndTime);
+
+            float last = last_frame_time.GetValueOrDefault(userId, float.MinValue);
+            float baseTime = last == float.MinValue ? 0f : last + 1f;
+            float targetEnd = summary != null
+                ? Math.Max(baseTime, (float)(summary.Value.LastObjectEndTime + 500))
+                : Math.Max(baseTime, (last == float.MinValue ? 1000f : last + 250f));
+
+            var cursor = last_cursor.TryGetValue(userId, out var pos) ? pos : (256f, 192f);
+            if (frames.Count == 0 || frames[^1].Time < targetEnd)
+            {
+                frames.Add(new LegacyReplayFrame(targetEnd, cursor.Item1, cursor.Item2, ReplayButtonState.None));
+                last_frame_time[userId] = targetEnd;
+            }
+
+            var finalHeader = header(state, effectiveScore, hasJudgedBeforeEnd ? summary?.MaxHits : null);
+            await group.SendAsync(nameof(ISpectatorClient.UserSentFrames), userId, new FrameDataBundle(finalHeader, frames));
+            await finish(userId, SpectatedUserState.Passed);
         }
 
         private static async Task finish(int userId, SpectatedUserState how)
         {
+            cancelFallbackPass(userId);
             last_bundle_at.TryRemove(userId, out _);
             last_frame_time.TryRemove(userId, out _);
+            first_frame_time.TryRemove(userId, out _);
+            last_cursor.TryRemove(userId, out _);
+            last_score.TryRemove(userId, out _);
+            last_seed_bundle.TryRemove(userId, out _);
             if (!plays.TryRemove(userId, out var state) || spectatorHub == null)
                 return;
 
@@ -471,7 +674,7 @@ namespace osu.Server.Spectator.Hubs.Spectator
         /// the combo part estimated (stable sends counts, not each hit's combo: one run as long as the max combo,
         /// the other hits shared out between the misses).
         /// </summary>
-        private static FrameHeader header(SpectatorState state, StableScore? score)
+        private static FrameHeader header(SpectatorState state, StableScore? score, int? completeMaxHits = null)
         {
             var statistics = new Dictionary<HitResult, int>();
             var processorStatistics = new ScoreProcessorStatistics();
@@ -543,6 +746,13 @@ namespace osu.Server.Spectator.Hubs.Spectator
 
                 accuracy = ratio(processorStatistics.BaseScore, processorStatistics.MaximumBaseScore);
                 processorStatistics.ComboPortion = comboPortion(comboHits, comboHits > 0 ? comboBase / comboHits : 0, score.MaxCombo, score.CountMiss);
+            }
+
+            if (completeMaxHits is int maxHits && maxHits > 0)
+            {
+                int currentJudged = statistics.Values.Sum();
+                if (maxHits > currentJudged)
+                    statistics[HitResult.IgnoreHit] = maxHits - currentJudged;
             }
 
             return new FrameHeader(
@@ -653,6 +863,85 @@ namespace osu.Server.Spectator.Hubs.Spectator
                   .Where(kv => int.TryParse(kv.Key, NumberStyles.None, CultureInfo.InvariantCulture, out _))
                   .ToDictionary(kv => int.Parse(kv.Key, CultureInfo.InvariantCulture), kv => kv.Value);
         }
+
+        private static async Task writeLocalWatchersAndMerge(IDatabase db, long nowMs)
+        {
+            int[] localWatched = watchers.Where(kv => !kv.Value.IsEmpty).Select(kv => kv.Key).ToArray();
+            var localWatcherIds = watchers.Where(kv => !kv.Value.IsEmpty)
+                                          .ToDictionary(kv => kv.Key.ToString(CultureInfo.InvariantCulture), kv => kv.Value.Values.Distinct().ToArray());
+            var specSnapshot = JsonSerializer.Serialize(new SpectatorNodeSnapshot
+            {
+                AtUnixMs = nowMs,
+                Watched = localWatched,
+                Watchers = localWatcherIds,
+            });
+            await db.HashSetAsync(SPECTATOR_NODES_KEY, instance_id, specSnapshot);
+            await db.KeyExpireAsync(SPECTATOR_NODES_KEY, TimeSpan.FromSeconds(30), CommandFlags.FireAndForget);
+            await publishMergedWatchers(db, nowMs);
+        }
+
+        private static async Task<BeatmapSummary?> getBeatmapSummaryAsync(int beatmapId, int rulesetId, APIMod[] apiMods)
+        {
+            string modKey = string.Join(',', apiMods.Select(m => m.Acronym).OrderBy(a => a, StringComparer.Ordinal));
+            string cacheKey = $"{beatmapId}:{rulesetId}:{modKey}";
+            if (beatmap_summaries.TryGetValue(cacheKey, out var cached))
+                return cached;
+
+            try
+            {
+                string url = string.Format(CultureInfo.InvariantCulture, beatmap_url_template, beatmapId);
+                using var response = await beatmap_http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+                if (!response.IsSuccessStatusCode)
+                    return null;
+
+                await using var netStream = await response.Content.ReadAsStreamAsync();
+                using var ms = new MemoryStream();
+                byte[] buffer = new byte[16 * 1024];
+                int total = 0;
+                int read;
+                while ((read = await netStream.ReadAsync(buffer.AsMemory(0, buffer.Length))) > 0)
+                {
+                    total += read;
+                    if (total > max_osu_bytes)
+                        return null;
+                    ms.Write(buffer, 0, read);
+                }
+                ms.Position = 0;
+
+                if (ms.Length == 0)
+                    return null;
+
+                using var reader = new LineBufferedReader(ms);
+                var decoder = osu.Game.Beatmaps.Formats.Decoder.GetDecoder<Beatmap>(reader);
+                var rawBeatmap = decoder.Decode(reader);
+
+                var ruleset = LegacyHelper.GetRulesetFromLegacyID(rulesetId);
+                var mods = apiMods.Select(m => m.ToMod(ruleset)).ToArray();
+                var playable = new FlatWorkingBeatmap(rawBeatmap).GetPlayableBeatmap(ruleset.RulesetInfo, mods);
+
+                var processor = ruleset.CreateScoreProcessor();
+                processor.Mods.Value = mods;
+                processor.ApplyBeatmap(playable);
+
+                int maxHits = processor.MaximumStatistics.Values.Sum();
+                double lastObjectEnd = playable.HitObjects.Count > 0
+                    ? playable.HitObjects.Max(h => h.GetEndTime())
+                    : 0;
+
+                var summary = new BeatmapSummary(maxHits, lastObjectEnd);
+                if (beatmap_summaries.Count >= max_beatmap_cache)
+                    beatmap_summaries.Clear();
+                beatmap_summaries[cacheKey] = summary;
+                return summary;
+            }
+            catch (Exception e)
+            {
+                Console.WriteLine($"TomYum stable spectate: beatmap {beatmapId} summary failed: {e.Message}");
+                return null;
+            }
+        }
+
+        private readonly record struct BeatmapSummary(int MaxHits, double LastObjectEndTime);
 
         private static async Task publishMergedWatchers(IDatabase db, long nowMs)
         {
