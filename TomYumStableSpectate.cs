@@ -450,6 +450,7 @@ namespace osu.Server.Spectator.Hubs.Spectator
         private static async Task finish(int userId, SpectatedUserState how)
         {
             last_bundle_at.TryRemove(userId, out _);
+            last_frame_time.TryRemove(userId, out _);
             if (!plays.TryRemove(userId, out var state) || spectatorHub == null)
                 return;
 
@@ -565,12 +566,22 @@ namespace osu.Server.Spectator.Hubs.Spectator
         {
             static double run(int length)
             {
+                if (length <= 0)
+                    return 0;
+                const int exactCutoff = 64;
                 double sum = 0;
-                for (int c = 1; c <= length; c++)
+                int limit = Math.Min(length, exactCutoff);
+                for (int c = 1; c <= limit; c++)
                     sum += Math.Pow(c, ScoreProcessor.COMBO_EXPONENT);
-                return sum;
+                if (length <= exactCutoff)
+                    return sum;
+                const double p = ScoreProcessor.COMBO_EXPONENT;
+                static double antideriv(double n) =>
+                    Math.Pow(n, p + 1) / (p + 1) + 0.5 * Math.Pow(n, p) + (p / 12.0) * Math.Pow(n, p - 1);
+                return sum + antideriv(length) - antideriv(exactCutoff);
             }
 
+            hits = Math.Max(0, hits);
             int longest = Math.Clamp(maxCombo, 0, hits);
             int rest = hits - longest;
             int otherRuns = Math.Max(1, misses);
