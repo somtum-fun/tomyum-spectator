@@ -42,7 +42,9 @@ RUN grep -q 'usage.Item.ScoreTokens.Add(scoreToken.Value);' Hubs/Spectator/Spect
 # Custom rulesets (rulesets.info, pinned on TomYum's website) in multiplayer and spectating: see TomYumRulesets.cs.
 COPY TomYumRulesets.cs TomYumRulesets.cs
 RUN grep -q 'throw new UnsupportedRulesetException();' LegacyHelper.cs \
-    && sed -i 's/throw new UnsupportedRulesetException();/return TomYumRulesets.Get(id);/' LegacyHelper.cs \
+    && grep -q 'return new OsuRuleset();' LegacyHelper.cs \
+    && sed -i -e 's/throw new UnsupportedRulesetException();/return TomYumRulesets.Get(id);/' \
+        -e 's/return new OsuRuleset();/return new TomYumOsuRuleset();/' LegacyHelper.cs \
     && test "$(grep -rlE '[A-Za-z.]+ < 0 \|\| [A-Za-z.]+ > ILegacyRuleset.MAX_LEGACY_RULESET_ID' --include=*.cs Hubs | wc -l)" = 3 \
     && grep -rlE '[A-Za-z.]+ < 0 \|\| [A-Za-z.]+ > ILegacyRuleset.MAX_LEGACY_RULESET_ID' --include=*.cs Hubs \
        | xargs perl -0pi -e 's/\b([A-Za-z.]+) < 0 \|\| \1 > ILegacyRuleset\.MAX_LEGACY_RULESET_ID/!osu.Server.Spectator.TomYumRulesets.IsKnown($1)/g' \

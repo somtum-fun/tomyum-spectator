@@ -5,6 +5,7 @@
 // its ruleset the website's id, so rooms, user styles, mods and saved replays work for it as for osu!'s own.
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
@@ -14,14 +15,20 @@ using System.Security.Cryptography;
 using System.Text;
 using Dapper;
 using MySqlConnector;
+using osu.Framework.Bindables;
 using osu.Framework.Extensions;
+using osu.Framework.Localisation;
 using osu.Game.Beatmaps;
 using osu.Game.Beatmaps.Formats;
+using osu.Game.Configuration;
 using osu.Game.Extensions;
 using osu.Game.IO.Legacy;
 using osu.Game.IO.Serialization;
 using osu.Game.Replays.Legacy;
 using osu.Game.Rulesets;
+using osu.Game.Rulesets.Mods;
+using osu.Game.Rulesets.Osu;
+using osu.Game.Rulesets.Osu.Mods;
 using osu.Game.Rulesets.Replays;
 using osu.Game.Rulesets.Replays.Types;
 using osu.Game.Scoring;
@@ -248,5 +255,47 @@ namespace osu.Server.Spectator
             replayData.Append(@"-12345|0|0|0");
             return replayData.ToString();
         }
+    }
+
+    /// <summary>
+    /// osu!standard with TumThai's <see cref="TomYumDroidMod"/> (<c>DR</c>), so realtime multiplayer rooms and
+    /// spectating recognize <c>DR</c> and its <c>precise_timing</c> setting against stock NuGet <c>ppy.osu.Game</c>.
+    /// </summary>
+    public sealed class TomYumOsuRuleset : OsuRuleset
+    {
+        public override IEnumerable<Mod> GetModsFor(ModType type) =>
+            type == ModType.Conversion
+                ? base.GetModsFor(type).Append(new TomYumDroidMod())
+                : base.GetModsFor(type);
+    }
+
+    public sealed class TomYumDroidMod : Mod, IApplicableMod
+    {
+        public override string Name => "osu!droid";
+        public override string Acronym => "DR";
+        public override ModType Type => ModType.Conversion;
+        public override LocalisableString Description => "osu!droid circle size, hit windows, and 3-cursor multi-touch controls.";
+        public override string ExtendedIconInformation => PreciseTiming.Value ? "PR" : string.Empty;
+        public override bool HasImplementation => true;
+        public override bool UserPlayable => true;
+        public override bool ValidForMultiplayer => true;
+        public override bool ValidForMultiplayerAsFreeMod => true;
+        public override bool ValidForFreestyleAsRequiredMod => false;
+        public override bool Ranked => true;
+
+        public override Type[] IncompatibleMods => new[]
+        {
+            typeof(ModAutoplay),
+            typeof(OsuModAutopilot),
+            typeof(ModTouchDevice),
+            typeof(OsuModClassic),
+            typeof(OsuModStrictTracking),
+            typeof(InputBlockingMod),
+            typeof(OsuModTargetPractice),
+            typeof(OsuModBloom),
+        };
+
+        [SettingSource("Precise timing", "Use osu!droid Precise (PR) hit windows.")]
+        public BindableBool PreciseTiming { get; } = new BindableBool();
     }
 }
