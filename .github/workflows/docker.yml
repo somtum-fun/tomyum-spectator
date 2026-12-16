@@ -1,0 +1,172 @@
+name: Publish Docker Image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: "Optional semver tag to publish as latest/release (e.g. v1.5.2)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: tomyum-spectator (${{ matrix.runner.arch }})
+    runs-on: ${{ matrix.runner.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - { os: ubuntu-24.04, arch: amd64, platform: linux/amd64 }
+          - { os: ubuntu-24.04-arm, arch: arm64, platform: linux/arm64 }
+    env:
+      DOCKERHUB_ENABLED: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+      DOCKERHUB_NS: ${{ vars.DOCKERHUB_NAMESPACE || secrets.DOCKERHUB_USERNAME }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        if: env.DOCKERHUB_ENABLED == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Compute image names
+        id: names
+        shell: bash
+        run: |
+          OWNER_LC="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          IMAGES="ghcr.io/${OWNER_LC}/tomyum-spectator"
+          if [[ "${DOCKERHUB_ENABLED}" == "true" && -n "${DOCKERHUB_NS}" ]]; then
+            DH_LC="$(echo "${DOCKERHUB_NS}" | tr '[:upper:]' '[:lower:]')"
+            IMAGES="${IMAGES},docker.io/${DH_LC}/tomyum-spectator"
+          fi
+          echo "images=${IMAGES}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push by digest (${{ matrix.runner.arch }})
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: ${{ matrix.runner.platform }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=MIT
+          outputs: type=image,"name=${{ steps.names.outputs.images }}",push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=tomyum-spectator-${{ matrix.runner.arch }}
+          cache-to: type=gha,mode=max,scope=tomyum-spectator-${{ matrix.runner.arch }}
+
+      - name: Export digest
+        shell: bash
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digests-tomyum-spectator-${{ matrix.runner.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Merge manifest (tomyum-spectator)
+    needs: build
+    runs-on: ubuntu-24.04
+    env:
+      DOCKERHUB_ENABLED: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+      DOCKERHUB_NS: ${{ vars.DOCKERHUB_NAMESPACE || secrets.DOCKERHUB_USERNAME }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
+
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-tomyum-spectator-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        if: env.DOCKERHUB_ENABLED == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Compute tags and create multi-arch manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          OWNER_LC="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          REPOS=("ghcr.io/${OWNER_LC}/tomyum-spectator")
+          if [[ "${DOCKERHUB_ENABLED}" == "true" && -n "${DOCKERHUB_NS}" ]]; then
+            DH_LC="$(echo "${DOCKERHUB_NS}" | tr '[:upper:]' '[:lower:]')"
+            REPOS+=("docker.io/${DH_LC}/tomyum-spectator")
+          fi
+
+          REF_TAG="${{ inputs.version_tag }}"
+          if [[ -z "${REF_TAG}" && "${{ github.ref_type }}" == "tag" ]]; then
+            REF_TAG="${{ github.ref_name }}"
+          fi
+
+          TAGS=()
+          if [[ "${REF_TAG}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            MAJOR="${BASH_REMATCH[1]}"
+            MINOR="${BASH_REMATCH[2]}"
+            PATCH="${BASH_REMATCH[3]}"
+            TAGS+=("${MAJOR}.${MINOR}.${PATCH}" "${MAJOR}.${MINOR}" "${MAJOR}" "latest")
+            if [[ "${{ github.ref }}" == "refs/heads/main" ]]; then
+              TAGS+=("main")
+            fi
+          elif [[ -n "${REF_TAG}" ]]; then
+            TAGS+=("${REF_TAG#v}" "latest")
+          else
+            SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+            TAGS+=("main" "sha-${SHORT_SHA}" "latest")
+          fi
+
+          cd /tmp/digests
+          DIGEST_FILES=(*)
+
+          for repo in "${REPOS[@]}"; do
+            TAG_ARGS=()
+            for t in "${TAGS[@]}"; do
+              TAG_ARGS+=(-t "${repo}:${t}")
+            done
+            SOURCES=()
+            for d in "${DIGEST_FILES[@]}"; do
+              SOURCES+=("${repo}@sha256:${d}")
+            done
+            docker buildx imagetools create "${TAG_ARGS[@]}" "${SOURCES[@]}"
+            docker buildx imagetools inspect "${repo}:${TAGS[0]}"
+          done
