@@ -1,0 +1,197 @@
+--- a/Hubs/Multiplayer/ServerMultiplayerRoom.cs
++++ b/Hubs/Multiplayer/ServerMultiplayerRoom.cs
+@@ -819,7 +819,7 @@
+             if (user == null)
+                 throw new InvalidStateException("User is not in the room.");
+
+-            Log(user, $"Adding playlist item for beatmap {item.BeatmapID}");
++            Log(user, $"Adding playlist item for beatmap {item.BeatmapID}", LogLevel.Debug);
+             await MatchController.AddPlaylistItem(item, user);
+
+             await UpdateRoomStateIfRequired();
+@@ -838,7 +838,7 @@
+             if (user == null)
+                 throw new InvalidStateException("User is not in the room.");
+
+-            Log(user, $"Editing playlist item {item.ID} for beatmap {item.BeatmapID}");
++            Log(user, $"Editing playlist item {item.ID} for beatmap {item.BeatmapID}", LogLevel.Debug);
+             await MatchController.EditPlaylistItem(item, user);
+         }
+
+--- a/Hubs/Multiplayer/Standard/StandardMatchController.cs
++++ b/Hubs/Multiplayer/Standard/StandardMatchController.cs
+@@ -335,10 +335,10 @@
+                 var beatmap = await db.GetBeatmapAsync(item.BeatmapID);
+
+                 if (beatmap == null)
+-                    throw new InvalidStateException("Attempted to add a beatmap which does not exist online.");
++                    throw new InvalidStateException(TomYumDiagnostics.MissingMap);
+
+                 if (item.BeatmapChecksum != beatmap.checksum)
+-                    throw new InvalidStateException("Attempted to add a beatmap which has been modified.");
++                    throw new InvalidStateException(TomYumDiagnostics.DifferentMap);
+
+                 if (!osu.Server.Spectator.TomYumRulesets.IsKnown(item.RulesetID))
+                     throw new InvalidStateException("Attempted to select an unsupported ruleset.");
+@@ -366,10 +366,10 @@
+                 var beatmap = await db.GetBeatmapAsync(item.BeatmapID);
+
+                 if (beatmap == null)
+-                    throw new InvalidStateException("Attempted to add a beatmap which does not exist online.");
++                    throw new InvalidStateException(TomYumDiagnostics.MissingMap);
+
+                 if (item.BeatmapChecksum != beatmap.checksum)
+-                    throw new InvalidStateException("Attempted to add a beatmap which has been modified.");
++                    throw new InvalidStateException(TomYumDiagnostics.DifferentMap);
+
+                 if (!osu.Server.Spectator.TomYumRulesets.IsKnown(item.RulesetID))
+                     throw new InvalidStateException("Attempted to select an unsupported ruleset.");
+--- a/Hubs/ScoreUploader.cs
++++ b/Hubs/ScoreUploader.cs
+@@ -92,12 +92,12 @@
+                     {
+                         if (dbScore == null)
+                         {
+-                            logger.LogDebug("Score upload timed out for token: {tokenId}", item.Token);
++                            logger.LogInformation("Replay outcome=score_timeout beatmap={BeatmapId}", item.Score.Beatmap.beatmap_id);
+                             DogStatsd.Increment($"{statsd_prefix}.timed_out");
+                         }
+                         else
+                         {
+-                            logger.LogError("Score failed to upload successfully.");
++                            logger.LogError("Replay outcome=upload_timeout score={ScoreId}", dbScore.id);
+                         }
+
+                         dropItem(item);
+@@ -132,14 +132,24 @@
+                     item.Score.Score.ScoreInfo.Passed = dbScore.passed;
+
+                     await scoreStorage.WriteAsync(item);
++                    if (item.EncodingSkipped)
++                    {
++                        logger.LogWarning("Replay outcome=encoding_skipped score={ScoreId} ruleset={RulesetId}",
++                            dbScore.id, item.Score.Score.ScoreInfo.Ruleset?.OnlineID);
++                        dropItem(item);
++                        continue;
++                    }
++
+                     await db.MarkScoreHasReplay(item.Score.Score);
++                    logger.LogInformation("Replay outcome=saved score={ScoreId} beatmap={BeatmapId} ruleset={RulesetId}",
++                        dbScore.id, item.Score.Beatmap.beatmap_id, item.Score.Score.ScoreInfo.Ruleset?.OnlineID);
+                     DogStatsd.Increment($"{statsd_prefix}.uploaded");
+
+                     dropItem(item);
+                 }
+                 catch (Exception e)
+                 {
+-                    logger.LogError(e, "Error during score upload");
++                    logger.LogError(e, "Replay retry score={ScoreId} beatmap={BeatmapId}", item.Score.Score.ScoreInfo.OnlineID, item.Score.Beatmap.beatmap_id);
+                     DogStatsd.Increment($"{statsd_prefix}.failed");
+
+                     // Retry in the case of a transient failure.
+@@ -158,7 +168,7 @@
+                 }, cancellationToken).ContinueWith(t =>
+                 {
+                     if (t.IsFaulted)
+-                        logger.LogError(t.Exception, "Error attempting to re-queue score upload");
++                        logger.LogError(t.Exception, "Replay outcome=requeue_failed score={ScoreId}", item.Score.Score.ScoreInfo.OnlineID);
+                 }, cancellationToken);
+             }
+
+@@ -186,6 +196,9 @@
+
+         public record UploadItem(long Token, BufferedScore Score, CancellationTokenSource Cancellation) : IDisposable
+         {
++            // FileScoreStorage can decline a custom replay without throwing.
++            public bool EncodingSkipped { get; set; }
++
+             public void Dispose()
+             {
+                 Cancellation.Dispose();
+--- a/Hubs/Spectator/SpectatorHub.cs
++++ b/Hubs/Spectator/SpectatorHub.cs
+@@ -274,7 +274,7 @@
+                             var expiredScore = await scoreBuffer.DequeueAsync(expiredToken);
+                             if (expiredScore != null)
+                                 await processScore(expiredToken, expiredScore);
+-                            Log($"Score for token {expiredToken} was dropped from buffer due to exceeding limit", LogLevel.Warning);
++                            Log("Replay buffer limit reached, processing oldest play", LogLevel.Warning);
+                         }
+
+                         usage.Item.ScoreTokens.Add(scoreToken.Value); TomYumPauseTracker.Begin(scoreToken.Value, state);
+@@ -365,7 +365,10 @@
+             // Skip replay processing on unranked beatmaps.
+             var status = buffered.Score.ScoreInfo.BeatmapInfo!.Status;
+             if (status < min_beatmap_status_for_replays || status > max_beatmap_status_for_replays)
++            {
++                Log($"Replay outcome=ineligible_map beatmap={buffered.Score.ScoreInfo.BeatmapInfo.OnlineID} status={status}");
+                 return;
++            }
+
+             buffered.Score.ScoreInfo.Date = DateTimeOffset.UtcNow;
+             // this call is a little expensive due to reflection usage, so only run it at the end of score processing
+@@ -447,6 +450,9 @@
+         {
+             Debug.Assert(state.Item != null);
+
++            if (state.Item.ScoreTokens.Count > 0)
++                Log($"Replay connection cleanup pending={state.Item.ScoreTokens.Count} beatmap={state.Item.State?.BeatmapID} ruleset={state.Item.State?.RulesetID}");
++
+             if (state.Item.State != null)
+                 await endPlaySession(state.Item.UserId, state.Item.State);
+
+--- a/LoggingHubFilter.cs
++++ b/LoggingHubFilter.cs
+@@ -31,7 +31,7 @@
+             }
+             catch (Exception e)
+             {
+-                logTarget.Error($"Failed to invoke hub method: {GetMethodCallDisplayString(invocationContext)}", e);
++                TomYumDiagnostics.Report(logTarget, invocationContext, e);
+                 throw;
+             }
+         }
+--- a/Startup.cs
++++ b/Startup.cs
+@@ -70,7 +70,7 @@
+                 // logging.AddFilter("Microsoft.AspNetCore.Http.Connections", LogLevel.Debug);
+
+                 logging.ClearProviders();
+-                logging.AddConsole();
++                TomYumDiagnostics.AddConsole(logging);
+ #if !DEBUG
+                 logging.AddSentry(options => options.MinimumEventLevel = LogLevel.Warning);
+ #endif
+--- a/Storage/FileScoreStorage.cs
++++ b/Storage/FileScoreStorage.cs
+@@ -31,26 +31,24 @@
+             {
+                 if (!TomYumRulesets.CanEncodeCustom(score.Score, beatmap))
+                 {
+-                    logger.LogWarning("Skipping custom ruleset replay for score {scoreId} ({ruleset}): cannot encode",
+-                        score.Score.ScoreInfo.OnlineID,
+-                        score.Score.ScoreInfo.Ruleset.ShortName);
++                    item.EncodingSkipped = true;
+                     return Task.CompletedTask;
+                 }
+
+-                logger.LogInformation("Writing custom ruleset replay for score {scoreId} ({ruleset}) to {filename}",
++                logger.LogDebug("Writing custom ruleset replay for score {scoreId} ({ruleset}) to {filename}",
+                     score.Score.ScoreInfo.OnlineID,
+                     score.Score.ScoreInfo.Ruleset.ShortName,
+                     filename);
+
+                 using (var outStream = File.Create(Path.Combine(AppSettings.ReplaysPath, filename)))
+-                    TomYumRulesets.EncodeCustomReplay(score.Score, beatmap, outStream);
++                    item.EncodingSkipped = !TomYumRulesets.EncodeCustomReplay(score.Score, beatmap, outStream);
+
+                 return Task.CompletedTask;
+             }
+
+             var legacyEncoder = new LegacyScoreEncoder(score.Score, beatmap);
+
+-            logger.LogInformation("Writing replay for score {scoreId} to {filename}",
++            logger.LogDebug("Writing replay for score {scoreId} to {filename}",
+                 score.Score.ScoreInfo.OnlineID,
+                 filename);
+

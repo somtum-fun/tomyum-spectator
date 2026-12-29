@@ -95,6 +95,16 @@ COPY patch-results-wait.pl /tmp/patch-results-wait.pl
 RUN f=Hubs/Multiplayer/Matchmaking/RankedPlay/Stages/ResultsStage.cs \
     && perl /tmp/patch-results-wait.pl < "$f" > "$f.new" && mv "$f.new" "$f" \
     && grep -q 'patch-results-wait.pl' "$f"
+# Keep the outcome of each replay write and report expected hub rejections once.
+COPY TomYumDiagnostics.cs TomYumDiagnostics.cs
+COPY patch-diagnostics.diff /tmp/patch-diagnostics.diff
+RUN cd /src && git apply --directory=osu.Server.Spectator /tmp/patch-diagnostics.diff
+# Count calls that may transfer a recording between the live buffer and upload queue.
+COPY TomYumRecordingStatus.cs TomYumRecordingStatus.cs
+RUN sed -i 's/\.AddSingleton<ScoreUploader>()/.AddSingleton<ScoreUploader>().AddHostedService<TomYumRecordingStatus>()/' Extensions/ServiceCollectionExtensions.cs \
+    && grep -q 'AddHostedService<TomYumRecordingStatus>' Extensions/ServiceCollectionExtensions.cs \
+    && sed -i '/TomYumFrameOrder.Reset(Context.GetUserId());/a\            using var handoff = new TomYumRecordingStatus.Handoff();' Hubs/Spectator/SpectatorHub.cs \
+    && test "$(grep -c 'new TomYumRecordingStatus.Handoff()' Hubs/Spectator/SpectatorHub.cs)" = 4
 RUN dotnet publish -c Release -o /out && rm -rf /out/runtimes /out/osu.Game.Resources.dll
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0
